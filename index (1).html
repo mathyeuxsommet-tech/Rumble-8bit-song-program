@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Switch Rumble Player</title>
+<style>body{font:16px system-ui;max-width:640px;margin:2em auto;padding:0 1em}button,select{font:inherit;padding:.4em .8em;margin:.2em}textarea{width:100%;height:4.5em;font-family:monospace}</style>
+<h1>Switch Rumble Player</h1>
+<p><button id="connect">1. Connect controller</button> <span id="status">Not connected</span></p>
+<p><label><b>Add MIDI files</b> (you can select all of them at once): <input type="file" id="midi" accept=".mid,.midi" multiple></label></p>
+<p><select id="song"></select></p>
+<p><button id="play">2. Play</button> <button id="pause">Pause</button> <button id="stop">Stop</button></p>
+<p><input type="range" id="seek" min="0" max="1000" value="0" style="width:75%"> <span id="time">0:00 / 0:00</span></p>
+<p>Strength <input id="amp" type="range" min="0.15" max="0.8" step="0.05" value="0.5">
+Bass strength <input id="bassVol" type="range" min="0" max="1" step="0.05" value="0.6"></p>
+<div id="midiOpts" hidden><p>Main melody <select id="melCh"></select> Bass <select id="basCh"></select></p>
+<p>Speed <input id="speed" type="number" value="100" min="25" max="300" style="width:4em">%
+Transpose <input id="shift" type="number" value="0" min="-3" max="3" style="width:3em"> octaves</p></div>
+<div id="textOpts"><p>Tempo <input id="bpm" type="number" value="140" min="40" max="300" style="width:5em"></p>
+<p>Melody (note:beats, R = rest)<textarea id="melody"></textarea></p>
+<p>Bass (optional)<textarea id="bass"></textarea></p></div>
+<script>
+const $ = id => document.getElementById(id);
+const SONGS = {
+ "Jingle Bells":[180,"E5:1 E5:1 E5:2 E5:1 E5:1 E5:2 E5:1 G5:1 C5:1.5 D5:.5 E5:4 F5:1 F5:1 F5:1.5 F5:.5 F5:1 E5:1 E5:1 E5:.5 E5:.5 E5:1 D5:1 D5:1 E5:1 D5:2 G5:2",""],
+ "Silent Night":[90,"G4:1.5 A4:.5 G4:1 E4:3 G4:1.5 A4:.5 G4:1 E4:3 D5:2 D5:1 B4:3 C5:2 C5:1 G4:3",""],
+ "We Wish You a Merry Christmas":[150,"G4:1 C5:1 C5:.5 D5:.5 C5:.5 B4:.5 A4:1 A4:1 A4:1 D5:1 D5:.5 E5:.5 D5:.5 C5:.5 B4:1 G4:1 G4:1 E5:1 E5:.5 F5:.5 E5:.5 D5:.5 C5:1 A4:1 G4:.5 G4:.5 A4:1 D5:1 B4:1 C5:2",""],
+ "Joy to the World":[100,"C6:1 B5:.75 A5:.25 G5:1.5 F5:.5 E5:1 D5:1 C5:1.5 G5:.5 A5:1.5 A5:.5 B5:1.5 B5:.5 C6:2",""],
+ "Deck the Halls":[130,"G5:1.5 F5:.5 E5:1 D5:1 C5:1 D5:1 E5:1 C5:1 D5:.5 E5:.5 F5:.5 D5:.5 E5:1.5 D5:.5 C5:1 B4:1 C5:2",""],
+ "Korobeiniki (Tetris tune)": [150,
+  "E5:1 B4:.5 C5:.5 D5:1 C5:.5 B4:.5 A4:1 A4:.5 C5:.5 E5:1 D5:.5 C5:.5 B4:1.5 C5:.5 D5:1 E5:1 C5:1 A4:1 A4:1 R:1",
+  "E2:2 E2:2 A2:2 A2:2 G#2:2 E2:2 A2:2 A2:2"],
+ "Ode to Joy": [120,
+  "E5:1 E5:1 F5:1 G5:1 G5:1 F5:1 E5:1 D5:1 C5:1 C5:1 D5:1 E5:1 E5:1.5 D5:.5 D5:2",
+  "C3:4 G2:4 C3:4 G2:4"],
+ "Twinkle Twinkle": [110,
+  "C5:1 C5:1 G5:1 G5:1 A5:1 A5:1 G5:2 F5:1 F5:1 E5:1 E5:1 D5:1 D5:1 C5:2",
+  "C3:4 F2:2 C3:2 F2:2 C3:2 G2:2 C3:2"]
+};
+// main melody channel for particular files (file name without .mid)
+const PRESETS={"phantasy-star-dungeon-arranged-":2,"yogurt-yard":3,"rainbow-resort-stage-select":1,"butter-buildings":4,
+ "world-map-2-koopahari-desert":1,"big-forest":3,"dark-matter":2,"rick-the-hamster":2,"cave":2,"cave-2-":1};
+let devices=[], counter=0, run=0;
+const SILENT=[0x00,0x01,0x40,0x40];
+
+// Encoding from dekuNukem's Switch reverse engineering notes
+function encode(freq, amp){
+  if(!freq||!amp) return SILENT;
+  // the motors resonate near 160 Hz, so turn notes around there down
+  amp=Math.max(0.13, amp*(1-0.6*Math.exp(-((Math.log2(freq/165)/0.3)**2))));
+  const e=Math.round(Math.log2(freq/10)*32);
+  const a=Math.round(amp>0.23 ? Math.log2(amp*8.7)*32 : Math.log2(amp*17)*16);
+  const hf=(Math.min(Math.max(e,0x61),0xDF)-0x60)*4;
+  const lfAmp=(a>>1)+0x40+((a&1)?0x8000:0);
+  const lf=Math.min(Math.max(e,0x41),0xBF)-0x40;
+  // notes under 160 Hz go to the low band, the rest to the high band
+  if(freq<160) return [0x00, 0x01, lf+(lfAmp>>8), lfAmp&0xFF];
+  return [hf&0xFF, (a*2)+(hf>>8), 0x40, 0x40];
+}
+function noteFreq(n){
+  if(n==="R") return 0;
+  const m=n.match(/^([A-G])(#|b)?(\d)$/);
+  if(!m) throw new Error("Bad note: "+n);
+  const s={C:0,D:2,E:4,F:5,G:7,A:9,B:11}[m[1]]+(m[2]==="#"?1:m[2]==="b"?-1:0);
+  return 440*2**((s+(+m[3]+1)*12-69)/12);
+}
+// Encoding from dekuNukem's Switch reverse engineering notes
+function encode(freq, amp){
+  if(!freq||!amp) return SILENT;
+  // the motors resonate near 160 Hz, so turn notes around there down
+  amp=Math.max(0.13, amp*(1-0.6*Math.exp(-((Math.log2(freq/165)/0.3)**2))));
+  const e=Math.round(Math.log2(freq/10)*32);
+  const a=Math.round(amp>0.23 ? Math.log2(amp*8.7)*32 : Math.log2(amp*17)*16);
+  const hf=(Math.min(Math.max(e,0x61),0xDF)-0x60)*4;
+  const lfAmp=(a>>1)+0x40+((a&1)?0x8000:0);
+  const lf=Math.min(Math.max(e,0x41),0xBF)-0x40;
+  // notes under 160 Hz go to the low band, the rest to the high band
+  if(freq<160) return [0x00, 0x01, lf+(lfAmp>>8), lfAmp&0xFF];
+  return [hf&0xFF, (a*2)+(hf>>8), 0x40, 0x40];
+}
+function noteFreq(n){
+  if(n==="R") return 0;
+  const m=n.match(/^([A-G])(#|b)?(\d)$/);
+  if(!m) throw new Error("Bad note: "+n);
+  const s={C:0,D:2,E:4,F:5,G:7,A:9,B:11}[m[1]]+(m[2]==="#"?1:m[2]==="b"?-1:0);
+  return 440*2**((s+(+m[3]+1)*12-69)/12);
+}
+function parse(text, beat){
+  let t=0;
+  return text.trim().split(/\s+/).filter(Boolean).map(tok=>{
+    const [n,len="1"]=tok.split(":");
+    if(!(+len>0)) throw new Error("Bad length: "+tok);
+    const ev={f:noteFreq(n),start:t,end:t+len*beat}; t=ev.end; return ev;
+  });
+}
+function parse(text, beat){
+  let t=0;
+  return text.trim().split(/\s+/).filter(Boolean).map(tok=>{
+    const [n,len="1"]=tok.split(":");
+    if(!(+len>0)) throw new Error("Bad length: "+tok);
+    const ev={f:noteFreq(n),start:t,end:t+len*beat}; t=ev.end; return ev;
+  });
+}
+function send(dev,id,bytes){return dev.sendReport(id,new Uint8Array(bytes));}
+async function rumble(dev,left,right){
+  await send(dev,0x10,[counter++&0xF,...left,...right]);
+}
+
+$("connect").onclick=async()=>{
+  if(!navigator.hid){$("status").textContent="Use Chrome or Edge on a computer.";return;}
+  try{
+    const picked=await navigator.hid.requestDevice({filters:[0x2006,0x2007,0x2009].map(productId=>({vendorId:0x057e,productId}))});
+    for(const d of picked){
+      if(!d.opened) await d.open();
+      // enable vibration (subcommand 0x48)
+      await send(d,0x01,[counter++&0xF,...SILENT,...SILENT,0x48,0x01]);
+      if(!devices.includes(d)) devices.push(d);
+    }
+    $("status").textContent=devices.map(d=>d.productName).join(", ")||"Nothing selected";
+  }catch(e){$("status").textContent="Could not connect: "+e.message;}
+};
+
+function parseMidi(buf){
+  const d=new Uint8Array(buf), v=new DataView(buf);
+  const tag=o=>String.fromCharCode(...d.slice(o,o+4));
+  if(d.length<14||tag(0)!=="MThd") throw new Error("Not a MIDI file");
+  const div=v.getUint16(12);
+  if(div&0x8000) throw new Error("This MIDI timing format is not supported");
+  const events=[];
+  for(let o=8+v.getUint32(4); o+8<=d.length;){
+    const len=v.getUint32(o+4), end=Math.min(o+8+len,d.length), isTrack=tag(o)==="MTrk";
+    let p=o+8, tick=0, status=0;
+    const vlq=()=>{let n=0,b;do{b=d[p++];n=n*128+(b&127);}while(b&128);return n;};
+    while(isTrack&&p<end){
+      tick+=vlq();
+      if(d[p]&128) status=d[p++];
+      if(status===0xFF){
+        const type=d[p++], l=vlq();
+        if(type===0x51) events.push({tick,tempo:(d[p]<<16)|(d[p+1]<<8)|d[p+2]});
+        p+=l;
+      } else if(status===0xF0||status===0xF7){ const l=vlq(); p+=l; }
+      else {
+        const kind=status&0xF0, ch=status&15, a=d[p++], b=(kind===0xC0||kind===0xD0)?0:d[p++];
+        if(kind===0x90||kind===0x80) events.push({tick,ch,note:a,on:kind===0x90&&b>0});
+      }
+    }
+    o+=8+len;
+  }
+  events.sort((a,b)=>a.tick-b.tick||(!!a.on-!!b.on));
+  let tempo=500000, last=0, ms=0;
+  const notes=[], open={};
+  for(const e of events){
+    ms+=(e.tick-last)*tempo/div/1000; last=e.tick;
+    if(e.tempo){tempo=e.tempo;continue;}
+    if(e.ch===9) continue; // drums
+    const k=e.ch+"-"+e.note;
+    if(open[k]){open[k].end=ms;delete open[k];}
+    if(e.on){open[k]={ch:e.ch,note:e.note,start:ms,end:ms};notes.push(open[k]);}
+  }
+  return notes.filter(n=>n.end>n.start);
+}
+// one motor plays one note at a time: keep the highest (melody) or lowest (bass)
+function mono(notes, highest){
+  const times=[...new Set(notes.flatMap(n=>[n.start,n.end]))].sort((a,b)=>a-b);
+  const byStart=[...notes].sort((a,b)=>a.start-b.start);
+  let active=[], i=0; const out=[];
+  for(let t=0;t<times.length-1;t++){
+    while(i<byStart.length&&byStart[i].start<=times[t]) active.push(byStart[i++]);
+    active=active.filter(n=>n.end>times[t]);
+    if(!active.length) continue;
+    const n=active.reduce((a,b)=>(highest?b.note>a.note:b.note<a.note)?b:a);
+    const prev=out[out.length-1];
+    if(prev&&prev.src===n&&prev.end===times[t]) prev.end=times[t+1];
+    else out.push({src:n,start:times[t],end:times[t+1]});
+  }
+  return out;
+}
+// move a note by whole octaves into the range the motor plays well
+function fit(note, lo, hi){
+  let f=440*2**((note-69)/12);
+  while(f<lo) f*=2;
+  while(f>hi) f/=2;
+  return f;
+}
+// chosen channel first; the other channels only fill its long silences
+function lead(notes, ch){
+  const main=mono(notes.filter(n=>n.ch===ch),true);
+  if(!main.length) return mono(notes,true);
+  const fill=mono(notes.filter(n=>n.ch!==ch),true), gaps=[], out=[...main];
+  let t=0;
+  for(const e of [...main,{start:Infinity,end:Infinity}]){
+    if(e.start-t>1500) gaps.push([t,e.start]);
+    t=e.end;
+  }
+  for(const [a,b] of gaps) for(const e of fill){
+    const start=Math.max(a,e.start), end=Math.min(b,e.end);
+    if(end>start) out.push({src:e.src,start,end});
+  }
+  return out.sort((x,y)=>x.start-y.start);
+}
+function midiTracks(midi){
+  const speed=Math.max(25,+$("speed").value||100)/100, shift=2**(+$("shift").value||0);
+  const m=$("melCh").value, b=$("basCh").value;
+  const mel=m==="none"?[]:m==="auto"?mono(midi,true):lead(midi,+m);
+  const bas=b==="none"?[]:mono(midi.filter(n=>b==="auto"?String(n.ch)!==m:n.ch===+b),false);
+  const conv=(list,lo,hi,k)=>list.map(e=>({f:fit(e.src.note,lo,hi)*k,start:e.start/speed,end:e.end/speed}));
+  return [conv(mel,220,1200,shift), conv(bas,82,140,1)];
+}
+
+let tracks=[[],[]], total=0, pos=0, playing=false, last=0, busy=false;
+const files={};
+const clock=ms=>Math.floor(ms/60000)+":"+String(Math.floor(ms/1000)%60).padStart(2,"0");
+function show(){
+  $("seek").value=total?Math.round(1000*pos/total):0;
+  $("time").textContent=clock(pos)+" / "+clock(total);
+}
+function build(){
+  try{
+    const midi=files[$("song").value];
+    const beat=60000/(+$("bpm").value||120);
+    tracks=midi?midiTracks(midi):[parse($("melody").value,beat),parse($("bass").value,beat)];
+    total=Math.max(0,...tracks.flat().map(e=>e.end));
+    pos=Math.min(pos,total); show(); return true;
+  }catch(e){$("status").textContent=e.message;return false;}
+}
+async function quiet(){for(const d of devices) await rumble(d,SILENT,SILENT).catch(()=>{});}
+function pause(){playing=false; quiet();}
+function stop(){pause(); pos=0; show();}
+function load(){
+  stop();
+  const name=$("song").value, midi=files[name];
+  $("midiOpts").hidden=!midi; $("textOpts").hidden=!!midi;
+  if(midi){
+    const chans=[...new Set(midi.map(n=>n.ch))].sort((a,b)=>a-b);
+    for(const id of ["melCh","basCh"]){
+      $(id).length=0;
+      for(const [label,val] of [["auto","auto"],["none","none"],...chans.map(c=>["channel "+(c+1),String(c)])])
+        $(id).add(new Option(label,val));
+    }
+    const p=PRESETS[name.toLowerCase()];
+    $("melCh").value=p&&chans.includes(p-1)?String(p-1):"auto";
+    $("basCh").value="auto"; $("speed").value=100; $("shift").value=0;
+  } else if(SONGS[name]) [$("bpm").value,$("melody").value,$("bass").value]=SONGS[name];
+  build();
+}
+for (const name in SONGS) $("song").add(new Option(name));
+$("song").onchange=load;
+for(const id of ["melCh","basCh","speed","shift","bpm","melody","bass"]) $(id).onchange=build;
+
+$("midi").onchange=async()=>{
+  let first=null, bad=[];
+  for(const file of $("midi").files){
+    const name=file.name.replace(/\.midi?$/i,"");
+    try{
+      const notes=parseMidi(await file.arrayBuffer());
+      if(!notes.length) throw new Error("No notes");
+      if(!files[name]) $("song").add(new Option(name,name));
+      files[name]=notes; first=first||name;
+    }catch(e){bad.push(file.name);}
+  }
+  if(first){$("song").value=first; load();}
+  $("status").textContent=bad.length?"Could not read: "+bad.join(", "):"Files added";
+};
+
+$("play").onclick=()=>{
+  if(!devices.length){$("status").textContent="Connect a controller first.";return;}
+  if(!build()) return;
+  if(pos>=total) pos=0;
+  playing=true; last=performance.now();
+};
+$("pause").onclick=pause;
+$("stop").onclick=stop;
+$("seek").oninput=()=>{pos=$("seek").value/1000*total; last=performance.now(); show();};
+
+async function tick(){
+  if(!playing||busy) return;
+  busy=true;
+  const now=performance.now(); pos+=now-last; last=now;
+  if(pos>=total){stop(); busy=false; return;}
+  const [mel,bas]=tracks.map((tr,i)=>{
+    const ev=tr.find(e=>pos>=e.start&&pos<e.end);
+    // short gap so repeated notes stay distinct, without swallowing very short notes
+    const on=ev&&pos<ev.end-Math.min(20,(ev.end-ev.start)*0.15);
+    return encode(on?ev.f:0, +$("amp").value*(i?+$("bassVol").value:1));
+  });
+  const two=devices.some(d=>d.productId===0x2006)&&devices.some(d=>d.productId===0x2007);
+  try{
+    for(const d of devices){
+      if(d.productId===0x2009) await rumble(d,mel,bas);
+      else if(two && d.productId===0x2007) await rumble(d,bas,bas);
+      else await rumble(d,mel,mel);
+    }
+  }catch(e){playing=false; $("status").textContent="Controller disconnected? "+e.message;}
+  if(!playing) await quiet();
+  show(); busy=false;
+}
+// a worker keeps the timing steady when this tab is in the background
+try{
+  const w=new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),16)"],{type:"text/javascript"})));
+  w.onmessage=tick;
+}catch(e){setInterval(tick,16);}
+load();
+</script></html>
